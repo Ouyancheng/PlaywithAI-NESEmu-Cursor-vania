@@ -69,7 +69,19 @@ if(WIN32)
     add_executable(TestAiNES WIN32
         src/win32/main.cpp
     )
-    target_link_libraries(TestAiNES PRIVATE nes_core winmm comdlg32)
+    target_compile_definitions(TestAiNES PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(TestAiNES PRIVATE
+        nes_core
+        d3d11
+        dxgi
+        d3dcompiler
+        dsound
+        dxguid
+        winmm
+        comdlg32
+        ole32
+        shell32
+    )
 endif()
 
 add_executable(nes_core_tests
