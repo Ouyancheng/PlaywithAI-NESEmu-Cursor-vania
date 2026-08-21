@@ -3,10 +3,12 @@
 #include "core/Cartridge.hpp"
 #include "core/Nes.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <vector>
 
 namespace {
 
@@ -174,10 +176,34 @@ void runApuDmcFetchSmokeTest() {
     assert((apu.cpuRead(0x4015) & 0x90) == 0x80);
 }
 
+void writeMmc1Bit(nes::Cartridge& cartridge, nes::u16 address, nes::u8 bit) {
+    cartridge.clockCpu();
+    cartridge.cpuWrite(address, static_cast<nes::u8>(bit & 1));
+    cartridge.clockCpu();
+}
+
 void writeMmc1Register(nes::Cartridge& cartridge, nes::u16 address, nes::u8 value) {
     for (int i = 0; i < 5; ++i) {
-        cartridge.cpuWrite(address, static_cast<nes::u8>((value >> i) & 1));
+        writeMmc1Bit(cartridge, address, static_cast<nes::u8>((value >> i) & 1));
     }
+}
+
+void resetMmc1Shift(nes::Cartridge& cartridge) {
+    cartridge.clockCpu();
+    cartridge.cpuWrite(0x8000, 0x80);
+    cartridge.clockCpu();
+}
+
+nes::Cartridge makeMmc1Cartridge(int prgBanks, int chrBanks, nes::Mirroring mirroring = nes::Mirroring::Horizontal) {
+    nes::Cartridge::Header header;
+    header.mapper = 1;
+    header.prgBanks = prgBanks;
+    header.chrBanks = chrBanks;
+    header.mirroring = mirroring;
+    header.fourScreen = mirroring == nes::Mirroring::FourScreen;
+    std::vector<nes::u8> prg(static_cast<std::size_t>(std::max(1, prgBanks)) * 16 * 1024);
+    std::vector<nes::u8> chr(chrBanks == 0 ? 8192 : static_cast<std::size_t>(chrBanks) * 8 * 1024);
+    return nes::Cartridge(header, std::move(prg), std::move(chr));
 }
 
 void runMmc1PrgRamAndLargeBankSmokeTest() {
@@ -209,6 +235,140 @@ void runMmc1PrgRamAndLargeBankSmokeTest() {
     writeMmc1Register(cartridge, 0xa000, 0x10);
     assert(cartridge.cpuRead(0xc000, data));
     assert(data == 0x31);
+}
+
+void runMmc1ControlAndChrRamBankingTest() {
+    auto cartridge = makeMmc1Cartridge(4, 0);
+    nes::u8 data = 0;
+
+    assert(cartridge.mirroring() == nes::Mirroring::Horizontal);
+    writeMmc1Register(cartridge, 0x8000, 0x00);
+    assert(cartridge.mirroring() == nes::Mirroring::SingleScreenLower);
+    writeMmc1Register(cartridge, 0x8000, 0x01);
+    assert(cartridge.mirroring() == nes::Mirroring::SingleScreenUpper);
+    writeMmc1Register(cartridge, 0x8000, 0x02);
+    assert(cartridge.mirroring() == nes::Mirroring::Vertical);
+    writeMmc1Register(cartridge, 0x8000, 0x03);
+    assert(cartridge.mirroring() == nes::Mirroring::Horizontal);
+
+    writeMmc1Register(cartridge, 0x8000, 0x1c);
+    assert(cartridge.ppuWrite(0x0000, 0x5a));
+    assert(cartridge.ppuWrite(0x1000, 0xa5));
+    assert(cartridge.ppuRead(0x0000, data) && data == 0x5a);
+    assert(cartridge.ppuRead(0x1000, data) && data == 0xa5);
+
+    writeMmc1Register(cartridge, 0xa000, 0x01);
+    writeMmc1Register(cartridge, 0xc000, 0x00);
+    assert(cartridge.ppuRead(0x0000, data) && data == 0xa5);
+    assert(cartridge.ppuRead(0x1000, data) && data == 0x5a);
+}
+
+void runMmc1PrgBankModesTest() {
+    nes::Cartridge::Header header;
+    header.mapper = 1;
+    header.prgBanks = 4;
+    header.chrBanks = 0;
+    std::vector<nes::u8> prg(header.prgBanks * 16 * 1024);
+    prg[0 * 0x4000] = 0x10;
+    prg[1 * 0x4000] = 0x11;
+    prg[2 * 0x4000] = 0x12;
+    prg[3 * 0x4000] = 0x13;
+    nes::Cartridge cartridge(header, std::move(prg), std::vector<nes::u8>(8192));
+    nes::u8 data = 0;
+
+    assert(cartridge.cpuRead(0x8000, data) && data == 0x10);
+    assert(cartridge.cpuRead(0xc000, data) && data == 0x13);
+
+    writeMmc1Register(cartridge, 0x8000, 0x08);
+    writeMmc1Register(cartridge, 0xe000, 0x02);
+    assert(cartridge.cpuRead(0x8000, data) && data == 0x10);
+    assert(cartridge.cpuRead(0xc000, data) && data == 0x12);
+
+    writeMmc1Register(cartridge, 0x8000, 0x00);
+    writeMmc1Register(cartridge, 0xe000, 0x03);
+    assert(cartridge.cpuRead(0x8000, data) && data == 0x12);
+    assert(cartridge.cpuRead(0xc000, data) && data == 0x13);
+}
+
+void runMmc1ConsecutiveWriteAndResetTest() {
+    auto cartridge = makeMmc1Cartridge(4, 0);
+    nes::u8 data = 0;
+    cartridge.cpuWrite(0x6000, 0x5a);
+
+    resetMmc1Shift(cartridge);
+    for (int i = 0; i < 4; ++i) {
+        writeMmc1Bit(cartridge, 0xe000, 0);
+    }
+    cartridge.clockCpu();
+    cartridge.cpuWrite(0xe000, 0x00);
+    cartridge.cpuWrite(0xe000, 0x01);
+    cartridge.clockCpu();
+    assert(cartridge.cpuRead(0x6000, data) && data == 0x5a);
+
+    resetMmc1Shift(cartridge);
+    cartridge.clockCpu();
+    cartridge.cpuWrite(0x8000, 0x00);
+    cartridge.cpuWrite(0x8000, 0x80);
+    cartridge.clockCpu();
+    writeMmc1Register(cartridge, 0x8000, 0x02);
+    assert(cartridge.mirroring() == nes::Mirroring::Vertical);
+}
+
+void runMmc1SeromFixedPrgTest() {
+    nes::Cartridge::Header header;
+    header.mapper = 1;
+    header.prgBanks = 2;
+    header.chrBanks = 1;
+    std::vector<nes::u8> prg(32 * 1024);
+    prg[0x0000] = 0x80;
+    prg[0x4000] = 0xc0;
+    nes::Cartridge cartridge(header, std::move(prg), std::vector<nes::u8>(8192));
+    nes::u8 data = 0;
+
+    writeMmc1Register(cartridge, 0xe000, 0x0f);
+    assert(cartridge.cpuRead(0x8000, data) && data == 0x80);
+    assert(cartridge.cpuRead(0xc000, data) && data == 0xc0);
+}
+
+void runMmc1FourScreenIgnoresControlTest() {
+    auto cartridge = makeMmc1Cartridge(4, 1, nes::Mirroring::FourScreen);
+    writeMmc1Register(cartridge, 0x8000, 0x00);
+    assert(cartridge.mirroring() == nes::Mirroring::FourScreen);
+}
+
+void runMmc1IncResetThroughCpuTest() {
+    nes::Cartridge::Header header;
+    header.mapper = 1;
+    header.prgBanks = 4;
+    header.chrBanks = 0;
+    std::vector<nes::u8> prg(header.prgBanks * 16 * 1024, 0xea);
+    prg[0x0000] = 0xee;
+    prg[0x0001] = 0x00;
+    prg[0x0002] = 0xe0;
+    prg[0x6000] = 0xff;
+    prg[1 * 0x4000] = 0x11;
+    prg[3 * 0x4000] = 0x13;
+    prg[0x7ffc] = 0x00;
+    prg[0x7ffd] = 0x80;
+    nes::Cartridge cartridge(header, std::move(prg), std::vector<nes::u8>(8192));
+
+    writeMmc1Register(cartridge, 0x8000, 0x00);
+    nes::u8 data = 0;
+    assert(cartridge.cpuRead(0xc000, data) && data == 0x11);
+
+    cartridge.clockCpu();
+    cartridge.clockCpu();
+
+    nes::Bus bus;
+    nes::CPU6502 cpu;
+    bus.insertCartridge(&cartridge);
+    cpu.connect(&bus);
+    cpu.reset();
+    for (int i = 0; i < 20; ++i) {
+        cpu.clock();
+    }
+
+    assert(cartridge.cpuRead(0xc000, data) && data == 0x13);
 }
 
 void runMmc3PrgRamAndMirroringSmokeTest() {
@@ -500,6 +660,12 @@ int main() {
     runApuFrameCounterSmokeTest();
     runApuDmcFetchSmokeTest();
     runMmc1PrgRamAndLargeBankSmokeTest();
+    runMmc1ControlAndChrRamBankingTest();
+    runMmc1PrgBankModesTest();
+    runMmc1ConsecutiveWriteAndResetTest();
+    runMmc1SeromFixedPrgTest();
+    runMmc1FourScreenIgnoresControlTest();
+    runMmc1IncResetThroughCpuTest();
     runMmc3PrgRamAndMirroringSmokeTest();
     runUxromBankSwitchAndChrRamSmokeTest();
     runMmc5SmokeTest();
